@@ -2,7 +2,7 @@
 
 An explainable, lightweight deep learning framework for **minimally invasive facial anonymization (defacing)** of sagittal T1w+Gd cranial MRI scans, trained to emulate **FreeSurfer MiDeFace v2** at a fraction of its cloud compute cost while mathematically guaranteeing zero intracranial alteration outside the predicted facial shell.
 
-> **Privacy & Ethics Notice (LGPD / HIPAA / IRB):** This repository contains **code only**. Raw and anonymized MRI volumes (`*.npy`, `*.nii*`, `*.dcm`), model checkpoints (`*.pt`, `*.tar`), and patient metadata (`LABELS.txt`) are strictly excluded via `.gitignore` and must never be committed.
+> **Privacy & Ethics Notice (LGPD / HIPAA / IRB):** This repository contains **code only**. Raw and anonymized MRI volumes (`*.npy`, `*.nii*`, `*.dcm`), model checkpoints (`*.pt`, `*.tar`), and patient metadata (`LABELS.txt`) are strictly excluded via `.gitignore`.
 
 ---
 
