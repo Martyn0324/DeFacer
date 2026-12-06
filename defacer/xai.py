@@ -10,6 +10,8 @@ Figures generated:
     4. Grad-CAM Landmark Attribution on the encoder bottleneck for the F-EDL face evidence channel.
     5. F-EDL Epistemic vs. Aleatoric Uncertainty Panel (tailored for the P6 Pediatric Sedation Mask case).
     6. Statistical Forest/Dumbbell Comparison & AWS vs. Colab T4/CPU Speedup Chart.
+    7. Radiology-Grade 3D Front-View Skin-Surface Reconstruction (sub-voxel ray-casting with 3-point
+       Blinn-Phong shading & SSAO — supports adult 3-panel and privacy-preserving pediatric 2-panel views).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy import ndimage
 import torch
 import torch.nn.functional as F
 
@@ -363,3 +366,222 @@ def plot_benchmark_summary(
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(save_path, bbox_inches="tight")
     plt.close(fig)
+
+
+def render_front_3d_skin(
+    vol_zyx: np.ndarray,
+    tau_skin: float,
+    dz_ratio: float = 0.65,
+    smooth_sigma: float = 1.15,
+    supersample: int = 2,
+    flip_lr: bool = True,
+) -> np.ndarray:
+    """Render a radiology-grade anterior 3D skin-surface reconstruction via sub-voxel ray-casting.
+
+    Mimics PACS / OsiriX / 3D Slicer 3D skin volume rendering without requiring OpenGL/VTK:
+      1. Resamples sagittal slices to true physical aspect ratio (dz/dy ~ 0.65 for 1.5T 3D FSPGR).
+      2. Extracts the largest 3D connected head component above `tau_skin` (removing stray air specks).
+      3. Refines first-hit anterior surface depth `x_sub` to sub-voxel precision along +X.
+      4. Evaluates continuous 3D analytical normals from Gaussian-smoothed intensity gradients.
+      5. Applies 3-point studio Blinn-Phong shading + multi-scale depth SSAO + anti-aliased silhouette.
+
+    Returns:
+        RGB float32 image of shape (Y, Z_iso, 3) in [0, 1], ready for matplotlib `imshow`.
+    """
+    # 1. Resample Z (Left-Right) to isotropic physical spacing relative to (Y=SI, X=AP)
+    v_iso = ndimage.zoom(vol_zyx.astype(np.float32), zoom=(dz_ratio, 1.0, 1.0), order=1)
+    if flip_lr:
+        v_iso = v_iso[::-1].copy()
+
+    v_sm = ndimage.gaussian_filter(v_iso, sigma=smooth_sigma)
+
+    # 2. Largest 3D connected component above tau_skin + 1-step morphological closing for thin skin
+    bin_vol = v_sm > tau_skin
+    lbl, n = ndimage.label(bin_vol)
+    if n > 0:
+        sizes = ndimage.sum(bin_vol, lbl, range(1, n + 1))
+        head_mask = lbl == (int(np.argmax(sizes)) + 1)
+    else:
+        head_mask = bin_vol
+    head_mask = ndimage.binary_closing(head_mask, iterations=1)
+
+    head_dil = ndimage.binary_dilation(head_mask, iterations=3)
+    v_clean = np.where(head_dil, v_sm, tau_skin - 0.5).astype(np.float32)
+
+    # Precompute continuous 3D intensity gradients at native isotropic resolution
+    gz, gy, gx = np.gradient(v_clean)
+
+    # 3. Sub-voxel first-hit depth along anterior->posterior (+X) at native isotropic resolution
+    Z0, Y0, X0 = v_clean.shape
+    hit0 = head_mask.any(axis=2)
+    x_idx0 = np.argmax(head_mask, axis=2)
+
+    z0_grid, y0_grid = np.meshgrid(np.arange(Z0), np.arange(Y0), indexing="ij")
+    x_prev0 = np.clip(x_idx0 - 1, 0, X0 - 1)
+    v0 = v_clean[z0_grid, y0_grid, x_prev0]
+    v1 = v_clean[z0_grid, y0_grid, x_idx0]
+    denom = np.where(np.abs(v1 - v0) > 1e-5, v1 - v0, 1.0)
+    frac = np.clip((tau_skin - v0) / denom, 0.0, 1.0)
+    x_sub0 = np.where(x_idx0 > 0, x_prev0 + frac, x_idx0.astype(np.float32))
+
+    # Extend boundary depth via nearest foreground neighbor before 2D supersampling (zero edge bleeding)
+    if np.any(hit0) and not np.all(hit0):
+        _, nn_idx = ndimage.distance_transform_edt(~hit0, return_indices=True)
+        x_sub0_ext = x_sub0[nn_idx[0], nn_idx[1]]
+    else:
+        x_sub0_ext = x_sub0
+
+    if supersample > 1:
+        x_sub = ndimage.zoom(x_sub0_ext.astype(np.float32), zoom=supersample, order=1)
+        hit_alpha = np.clip(ndimage.zoom(hit0.astype(np.float32), zoom=supersample, order=1), 0.0, 1.0)
+        hit = hit_alpha > 0.35
+    else:
+        x_sub = x_sub0_ext.astype(np.float32)
+        hit_alpha = hit0.astype(np.float32)
+        hit = hit0
+
+    Z, Y = x_sub.shape
+    z_grid, y_grid = np.meshgrid(np.arange(Z), np.arange(Y), indexing="ij")
+
+    # Map supersampled 2D surface hits back into continuous 3D isotropic gradient field
+    z_scale = (Z0 - 1) / max(Z - 1, 1)
+    y_scale = (Y0 - 1) / max(Y - 1, 1)
+    coords = np.array(
+        [
+            z_grid[hit].astype(np.float32) * z_scale,
+            y_grid[hit].astype(np.float32) * y_scale,
+            np.clip(x_sub[hit].astype(np.float32), 0.0, float(X0 - 1)),
+        ]
+    )
+    nz = -ndimage.map_coordinates(gz, coords, order=1, mode="nearest")
+    ny = -ndimage.map_coordinates(gy, coords, order=1, mode="nearest")
+    nx = -ndimage.map_coordinates(gx, coords, order=1, mode="nearest")
+
+    n_len = np.sqrt(nz * nz + ny * ny + nx * nx) + 1e-8
+    nz /= n_len
+    ny /= n_len
+    nx /= n_len
+    flip_n = nx > 0
+    nz[flip_n] *= -1.0
+    ny[flip_n] *= -1.0
+    nx[flip_n] *= -1.0
+
+    # 4. Multi-scale depth-based Screen-Space Ambient Occlusion (SSAO) & depth cueing
+    d_max = float(np.max(x_sub[hit])) if np.any(hit) else float(X0)
+    d_min = float(np.min(x_sub[hit])) if np.any(hit) else 0.0
+    depth_fill = np.where(hit, x_sub, d_max)
+    blur_s = ndimage.gaussian_filter(depth_fill, sigma=3.0 * supersample)
+    blur_l = ndimage.gaussian_filter(depth_fill, sigma=9.0 * supersample)
+    crevice = (
+        np.clip((x_sub - blur_s) / 10.0, 0.0, 1.0) * 0.55
+        + np.clip((x_sub - blur_l) / 22.0, 0.0, 1.0) * 0.45
+    )
+    ao = np.clip(1.0 - 0.52 * crevice[hit], 0.42, 1.0)
+    depth_norm = np.clip((x_sub[hit] - d_min) / max(d_max - d_min, 1.0), 0.0, 1.0)
+    depth_cue = 1.0 - 0.28 * (depth_norm ** 1.15)
+
+    # 5. 3-point clinical Blinn-Phong shading (warm skin-ivory albedo on slate-black radiology canvas)
+    def _unit(vec: Sequence[float]) -> np.ndarray:
+        arr = np.asarray(vec, dtype=np.float32)
+        return arr / float(np.linalg.norm(arr))
+
+    view_v = _unit((0.0, 0.0, -1.0))
+    l_key = _unit((-0.38, -0.42, -0.82))
+    l_fill = _unit((0.55, 0.20, -0.81))
+    l_top = _unit((0.0, -0.75, -0.66))
+    h_key = _unit(l_key + view_v)
+    h_fill = _unit(l_fill + view_v)
+
+    diff1 = np.clip(nz * l_key[0] + ny * l_key[1] + nx * l_key[2], 0.0, 1.0)
+    diff2 = np.clip(nz * l_fill[0] + ny * l_fill[1] + nx * l_fill[2], 0.0, 1.0)
+    diff3 = np.clip(nz * l_top[0] + ny * l_top[1] + nx * l_top[2], 0.0, 1.0)
+    spec1 = np.clip(nz * h_key[0] + ny * h_key[1] + nx * h_key[2], 0.0, 1.0) ** 26.0
+    spec2 = np.clip(nz * h_fill[0] + ny * h_fill[1] + nx * h_fill[2], 0.0, 1.0) ** 18.0
+
+    albedo = np.array([0.89, 0.78, 0.70], dtype=np.float32)
+    ambient = 0.20 * ao
+    light_rgb = (
+        ambient[:, None] * np.array([0.95, 0.96, 1.00], dtype=np.float32)
+        + (0.72 * diff1 * ao)[:, None] * np.array([1.00, 0.97, 0.93], dtype=np.float32)
+        + (0.28 * diff2 * ao)[:, None] * np.array([0.88, 0.93, 1.00], dtype=np.float32)
+        + (0.16 * diff3 * ao)[:, None] * np.array([1.00, 0.98, 0.96], dtype=np.float32)
+    )
+    spec_rgb = (0.16 * spec1 * ao + 0.05 * spec2 * ao)[:, None] * np.array([1.0, 0.98, 0.96], dtype=np.float32)
+    shaded = np.clip((albedo[None, :] * light_rgb + spec_rgb) * depth_cue[:, None], 0.0, 1.0)
+
+    bg_rgb = np.array([0.045, 0.055, 0.075], dtype=np.float32)
+    img_zy = np.broadcast_to(bg_rgb, (Z, Y, 3)).copy()
+    alpha_hit = np.clip((hit_alpha[hit] - 0.35) / 0.65, 0.0, 1.0)[:, None]
+    img_zy[hit] = alpha_hit * shaded + (1.0 - alpha_hit) * bg_rgb[None, :]
+    img_yz = np.transpose(img_zy, (1, 0, 2))  # (Y=Superior->Inferior, Z=Left->Right, 3)
+
+    if supersample > 1:
+        h2 = (img_yz.shape[0] // supersample) * supersample
+        w2 = (img_yz.shape[1] // supersample) * supersample
+        img_yz = (
+            img_yz[:h2, :w2]
+            .reshape(h2 // supersample, supersample, w2 // supersample, supersample, 3)
+            .mean(axis=(1, 3))
+        )
+
+    return np.clip(img_yz, 0.0, 1.0)
+
+
+def plot_3d_skin_face_comparison(
+    orig_vol: Optional[np.ndarray],
+    mideface_vol: np.ndarray,
+    defacer_vol: np.ndarray,
+    tau_skin: float,
+    title: str,
+    save_path: str | Path,
+    subtitle: str = "",
+    include_original: bool = True,
+    dz_ratio: float = 0.65,
+    smooth_sigma: float = 1.15,
+    supersample: int = 2,
+) -> None:
+    """Plot front-view 3D skin-surface reconstructions side-by-side (3-panel adult or 2-panel pediatric).
+
+    When `include_original=False` (required for pediatric privacy protection), `orig_vol` is never
+    rendered and only MiDeFace v2 vs. DeFacer-v2.2 are displayed.
+    """
+    panels = []
+    if include_original and orig_vol is not None:
+        panels.append((
+            "Original T1w+Gd MRI\n(Identifiable 3D Face)",
+            render_front_3d_skin(orig_vol, tau_skin, dz_ratio=dz_ratio, smooth_sigma=smooth_sigma, supersample=supersample),
+            "#FF6B6B",
+        ))
+    panels.append((
+        "MiDeFace v2 (FreeSurfer)\nReference Anonymization",
+        render_front_3d_skin(mideface_vol, tau_skin, dz_ratio=dz_ratio, smooth_sigma=smooth_sigma, supersample=supersample),
+        "#4ECDC4",
+    ))
+    panels.append((
+        "DeFacer-v2.2 (Ours)\nUnseen Cross-Validation Output",
+        render_front_3d_skin(defacer_vol, tau_skin, dz_ratio=dz_ratio, smooth_sigma=smooth_sigma, supersample=supersample),
+        "#2ECC71",
+    ))
+
+    ncols = len(panels)
+    fig, axes = plt.subplots(1, ncols, figsize=(4.6 * ncols, 5.8), dpi=200, facecolor="#0B0E14")
+    if ncols == 1:
+        axes = [axes]
+
+    for ax, (label, img, accent) in zip(axes, panels):
+        ax.imshow(img)
+        ax.set_title(label, color="white", fontsize=11.5, fontweight="bold", pad=10)
+        for spine in ax.spines.values():
+            spine.set_edgecolor(accent)
+            spine.set_linewidth(1.5)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig.suptitle(title, color="white", fontsize=13.5, fontweight="bold", y=0.98)
+    if subtitle:
+        fig.text(0.5, 0.015, subtitle, ha="center", va="bottom", color="#B8C4D4", fontsize=10.0)
+    plt.tight_layout(rect=[0, 0.04 if subtitle else 0, 1, 0.93])
+    Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+    plt.close(fig)
+

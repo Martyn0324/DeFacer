@@ -2,7 +2,7 @@
 
 An explainable, lightweight deep learning framework for **minimally invasive facial anonymization (defacing)** of sagittal T1w+Gd cranial MRI scans, trained to emulate **FreeSurfer MiDeFace v2** at a fraction of its cloud compute cost while mathematically guaranteeing zero intracranial alteration outside the predicted facial shell.
 
-> **Privacy & Ethics Notice (LGPD / HIPAA / IRB):** This repository contains **code only**. Raw and anonymized MRI volumes (`*.npy`, `*.nii*`, `*.dcm`), model checkpoints (`*.pt`, `*.tar`), and patient metadata (`LABELS.txt`) are strictly excluded via `.gitignore`.
+> **Privacy & Ethics Notice (LGPD / HIPAA / IRB):** This repository contains **code only**. Raw and anonymized MRI volumes (`*.npy`, `*.nii*`, `*.dcm`), model checkpoints (`*.pt`, `*.tar`), and patient metadata (`LABELS.txt`) are strictly excluded via `.gitignore` and must never be committed.
 
 ---
 
@@ -43,3 +43,14 @@ python3 scripts/benchmark_quantization.py \
   --eval-patient 8 \
   --out-dir ./quantization_results
 ```
+
+### Radiology-Grade 3D Skin-Surface Facial Reconstruction CLI
+```bash
+python3 scripts/render_3d_face_reconstruction.py \
+  --data-dir /path/to/DeFacer/data \
+  --labels /path/to/LABELS.txt \
+  --results-dir /path/to/results_v2_2 \
+  --adult-id 8 --pediatric-id 6 --seed 42
+```
+*(Automatically omits the pediatric original face to protect patient privacy; renders MiDeFace v2 vs. DeFacer-v2.2 only for the pediatric subject.)*
+

@@ -349,6 +349,69 @@ for pid in XAI_PATIENT_IDS:
         if fpath.exists():
             display(Image(filename=str(fpath)))"""
         ),
+        new_code_cell(
+            """#@title 9. Radiology-Grade 3D Front-View Skin-Surface Reconstruction (Adult P8 + Pediatric P6 Anonymized-Only)
+# Demonstrates clinical facial-recognition removal on 3D skin reconstructions (like OsiriX / 3D Slicer).
+# Privacy guard: For Pediatric P6 (sedation mask), ONLY MiDeFace v2 and DeFacer-v2.2 are rendered (no Original!).
+import json
+from IPython.display import Image, display
+from defacer.train import predict_patient_volume
+from defacer.xai import plot_3d_skin_face_comparison
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+vol_map = {v.patient_id: v for v in volumes}
+rec_map = {r.patient_id: r for r in records}
+fig_dir = OUTPUT_DIR / 'figures'
+
+def _render_patient_3d(pid: int, include_original: bool, seed: int = 42):
+    fold_idx = next(i for i, f in enumerate(STRATIFIED_5FOLDS) if pid in f)
+    ckpt_path = OUTPUT_DIR / 'checkpoints' / f'defacer_v2_seed{seed}_fold{fold_idx}.pt'
+    metric_path = OUTPUT_DIR / 'fold_metrics' / f'defacer_v2_seed{seed}_fold{fold_idx}.json'
+    if not ckpt_path.exists():
+        print(f"[SKIP] Fold {fold_idx} checkpoint for unseen test patient P{pid} not ready yet.")
+        return
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    model = build_model('defacer_v2', cfg).to(device).eval()
+    model.load_state_dict(ckpt['state_dict'])
+    vol = vol_map[pid]
+    rec = rec_map[pid]
+    preds = predict_patient_volume(
+        model, 'defacer_v2', vol, device,
+        batch_size=16 if device.type == 'cuda' else 8,
+        hard_gate_threshold=cfg.hard_gate_threshold,
+        use_amp=(device.type == 'cuda'),
+    )
+    m = json.loads(metric_path.read_text())['patients'][str(pid)] if metric_path.exists() else None
+    metric_str = (
+        f"SSIM={m['ssim_vs_target_win3']:.4f} | Cal. 3D Dice={m['dice_3d']:.3f} | "
+        f"Brain Core Invasion={m['brain_core_invasion_pct']:.3f}%"
+        if m else ""
+    )
+    if not include_original:
+        metric_str += "  [Original omitted for pediatric privacy]"
+    tau_skin = vol.bg_value + 0.22 * (vol.head_tissue_med - vol.bg_value)
+    suffix = "" if include_original else "_anonymized_only"
+    out_path = fig_dir / f"P{pid}_05_3d_skin_face_reconstruction{suffix}.png"
+    plot_3d_skin_face_comparison(
+        orig_vol=vol.orig if include_original else None,
+        mideface_vol=vol.defaced_raw,
+        defacer_vol=preds['pred'],
+        tau_skin=tau_skin,
+        title=f"3D Skin-Surface Reconstruction — P{pid} ({rec.diagnosis}, {rec.age_group}"
+              + (", Sedation Mask" if rec.sedation_mask else "") + ")",
+        subtitle=metric_str,
+        save_path=out_path,
+        include_original=include_original,
+    )
+    print("Saved:", out_path)
+    display(Image(filename=str(out_path)))
+
+# 1. Adult patient (P8: 3-panel Original vs. MiDeFace v2 vs. DeFacer-v2.2)
+_render_patient_3d(pid=8, include_original=True, seed=42)
+
+# 2. Pediatric patient with sedation mask (P6: 2-panel MiDeFace v2 vs. DeFacer-v2.2 ONLY)
+_render_patient_3d(pid=6, include_original=False, seed=42)"""
+        ),
     ]
 
     nb.cells = cells
