@@ -412,45 +412,25 @@ def render_front_3d_skin(
     gz, gy, gx = np.gradient(v_clean)
 
     # 3. Sub-voxel first-hit depth along anterior->posterior (+X) at native isotropic resolution
-    Z0, Y0, X0 = v_clean.shape
-    hit0 = head_mask.any(axis=2)
-    x_idx0 = np.argmax(head_mask, axis=2)
+    # (Ray-casting at native grid avoids phantom depth interpolation across sharp mask/forehead cliffs.)
+    Z, Y, X = v_clean.shape
+    hit = head_mask.any(axis=2)
+    x_idx = np.argmax(head_mask, axis=2)
 
-    z0_grid, y0_grid = np.meshgrid(np.arange(Z0), np.arange(Y0), indexing="ij")
-    x_prev0 = np.clip(x_idx0 - 1, 0, X0 - 1)
-    v0 = v_clean[z0_grid, y0_grid, x_prev0]
-    v1 = v_clean[z0_grid, y0_grid, x_idx0]
+    z_grid, y_grid = np.meshgrid(np.arange(Z), np.arange(Y), indexing="ij")
+    x_prev = np.clip(x_idx - 1, 0, X - 1)
+    v0 = v_clean[z_grid, y_grid, x_prev]
+    v1 = v_clean[z_grid, y_grid, x_idx]
     denom = np.where(np.abs(v1 - v0) > 1e-5, v1 - v0, 1.0)
     frac = np.clip((tau_skin - v0) / denom, 0.0, 1.0)
-    x_sub0 = np.where(x_idx0 > 0, x_prev0 + frac, x_idx0.astype(np.float32))
+    x_sub = np.where(x_idx > 0, x_prev + frac, x_idx.astype(np.float32))
 
-    # Extend boundary depth via nearest foreground neighbor before 2D supersampling (zero edge bleeding)
-    if np.any(hit0) and not np.all(hit0):
-        _, nn_idx = ndimage.distance_transform_edt(~hit0, return_indices=True)
-        x_sub0_ext = x_sub0[nn_idx[0], nn_idx[1]]
-    else:
-        x_sub0_ext = x_sub0
-
-    if supersample > 1:
-        x_sub = ndimage.zoom(x_sub0_ext.astype(np.float32), zoom=supersample, order=1)
-        hit_alpha = np.clip(ndimage.zoom(hit0.astype(np.float32), zoom=supersample, order=1), 0.0, 1.0)
-        hit = hit_alpha > 0.35
-    else:
-        x_sub = x_sub0_ext.astype(np.float32)
-        hit_alpha = hit0.astype(np.float32)
-        hit = hit0
-
-    Z, Y = x_sub.shape
-    z_grid, y_grid = np.meshgrid(np.arange(Z), np.arange(Y), indexing="ij")
-
-    # Map supersampled 2D surface hits back into continuous 3D isotropic gradient field
-    z_scale = (Z0 - 1) / max(Z - 1, 1)
-    y_scale = (Y0 - 1) / max(Y - 1, 1)
+    # Evaluate continuous 3D analytical normals at exact sub-voxel isosurface crossing
     coords = np.array(
         [
-            z_grid[hit].astype(np.float32) * z_scale,
-            y_grid[hit].astype(np.float32) * y_scale,
-            np.clip(x_sub[hit].astype(np.float32), 0.0, float(X0 - 1)),
+            z_grid[hit].astype(np.float32),
+            y_grid[hit].astype(np.float32),
+            np.clip(x_sub[hit].astype(np.float32), 0.0, float(X - 1)),
         ]
     )
     nz = -ndimage.map_coordinates(gz, coords, order=1, mode="nearest")
@@ -468,11 +448,11 @@ def render_front_3d_skin(
     nx[flip_n] *= -1.0
 
     # 4. Multi-scale depth-based Screen-Space Ambient Occlusion (SSAO) & depth cueing
-    d_max = float(np.max(x_sub[hit])) if np.any(hit) else float(X0)
+    d_max = float(np.max(x_sub[hit])) if np.any(hit) else float(X)
     d_min = float(np.min(x_sub[hit])) if np.any(hit) else 0.0
     depth_fill = np.where(hit, x_sub, d_max)
-    blur_s = ndimage.gaussian_filter(depth_fill, sigma=3.0 * supersample)
-    blur_l = ndimage.gaussian_filter(depth_fill, sigma=9.0 * supersample)
+    blur_s = ndimage.gaussian_filter(depth_fill, sigma=3.0)
+    blur_l = ndimage.gaussian_filter(depth_fill, sigma=9.0)
     crevice = (
         np.clip((x_sub - blur_s) / 10.0, 0.0, 1.0) * 0.55
         + np.clip((x_sub - blur_l) / 22.0, 0.0, 1.0) * 0.45
@@ -512,18 +492,11 @@ def render_front_3d_skin(
 
     bg_rgb = np.array([0.045, 0.055, 0.075], dtype=np.float32)
     img_zy = np.broadcast_to(bg_rgb, (Z, Y, 3)).copy()
-    alpha_hit = np.clip((hit_alpha[hit] - 0.35) / 0.65, 0.0, 1.0)[:, None]
-    img_zy[hit] = alpha_hit * shaded + (1.0 - alpha_hit) * bg_rgb[None, :]
+    img_zy[hit] = shaded
     img_yz = np.transpose(img_zy, (1, 0, 2))  # (Y=Superior->Inferior, Z=Left->Right, 3)
 
     if supersample > 1:
-        h2 = (img_yz.shape[0] // supersample) * supersample
-        w2 = (img_yz.shape[1] // supersample) * supersample
-        img_yz = (
-            img_yz[:h2, :w2]
-            .reshape(h2 // supersample, supersample, w2 // supersample, supersample, 3)
-            .mean(axis=(1, 3))
-        )
+        img_yz = ndimage.zoom(img_yz, zoom=(supersample, supersample, 1.0), order=3)
 
     return np.clip(img_yz, 0.0, 1.0)
 
