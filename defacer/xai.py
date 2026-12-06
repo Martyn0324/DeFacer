@@ -405,7 +405,7 @@ def render_front_3d_skin(
         head_mask = bin_vol
     head_mask = ndimage.binary_closing(head_mask, iterations=1)
 
-    head_dil = ndimage.binary_dilation(head_mask, iterations=3)
+    head_dil = ndimage.binary_dilation(head_mask, iterations=5)
     v_clean = np.where(head_dil, v_sm, tau_skin - 0.5).astype(np.float32)
 
     # Precompute continuous 3D intensity gradients at native isotropic resolution
@@ -457,10 +457,11 @@ def render_front_3d_skin(
     ny = -ndimage.map_coordinates(gy, coords, order=1, mode="nearest")
     nx = -ndimage.map_coordinates(gx, coords, order=1, mode="nearest")
 
-    n_len = np.sqrt(nz * nz + ny * ny + nx * nx) + 1e-8
-    nz /= n_len
-    ny /= n_len
-    nx /= n_len
+    n_len = np.sqrt(nz * nz + ny * ny + nx * nx)
+    degen = n_len < 1e-3
+    nx = np.where(degen, -1.0, nx / np.where(degen, 1.0, n_len))
+    ny = np.where(degen, 0.0, ny / np.where(degen, 1.0, n_len))
+    nz = np.where(degen, 0.0, nz / np.where(degen, 1.0, n_len))
     flip_n = nx > 0
     nz[flip_n] *= -1.0
     ny[flip_n] *= -1.0
