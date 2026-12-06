@@ -1,0 +1,38 @@
+# STRICT PRIVACY & PATIENT DATA PROTECTION (LGPD / HIPAA / IRB)
+# Never commit raw or anonymized MRI volumes, checkpoints, or patient metadata.
+*.npy
+*.npz
+*.nii
+*.nii.gz
+*.mgz
+*.mgh
+*.dcm
+*.dicom
+*.tar
+*.tar.gz
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.hdf5
+*.docx
+*.pdf
+data/
+docs/
+outputs/
+checkpoints/
+results/
+runs/
+LABELS.txt
+
+# Python / Jupyter artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+venv/
+env/
+.DS_Store
+*.log
